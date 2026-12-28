@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Faceless video maker</title>
+<style>
+:root{--bg:#eef0f7;--card:#fff;--ink:#171a2e;--line:#c5c9dc;--accent:#3b35c4;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#12142a;--card:#1d2040;--ink:#eef0fa;--line:#3d416b;--accent:#8f8aff;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:24px 16px;display:flex;flex-wrap:wrap;gap:32px}
+section{flex:1 1 320px}
+h1{font-size:1.8rem;margin:0 0 16px}
+label{display:block;margin:16px 0 4px;font-weight:600}
+textarea,input[type=file]{width:100%;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:10px;font:inherit}
+button{font:inherit;font-weight:600;padding:10px 16px;margin:16px 8px 0 0;border:2px solid var(--accent);border-radius:6px;background:none;color:var(--ink);cursor:pointer}
+#make{background:var(--accent);color:var(--card)}
+button:disabled{opacity:.5;cursor:default}
+canvas{width:100%;max-width:320px;aspect-ratio:9/16;display:block;margin:auto;border-radius:12px;background:#000}
+#save{display:block;text-align:center;margin-top:12px;color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+<section>
+<h1>Faceless video maker</h1>
+<label for="script">Script</label>
+<textarea id="script" rows="7">Most people quit right before things get easier. Start small. Show up every day. Let time do the heavy lifting.</textarea>
+<label for="pics">Background images (optional)</label>
+<input id="pics" type="file" accept="image/*" multiple>
+<label for="voice">Voiceover audio (optional)</label>
+<input id="voice" type="file" accept="audio/*">
+<button id="rec">Record voiceover</button>
+<button id="make">Create video</button>
+<p id="status" role="status">Keep this tab open while the video is being created.</p>
+</section>
+<section>
+<canvas id="c" width="720" height="1280"></canvas>
+<a id="save" hidden>Download video</a>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const c = $('c'), g = c.getContext('2d');
+let recorded = null, mic = null;
+const say = t => $('status').textContent = t;
+
+$('voice').onchange = () => recorded = null;
+
+$('rec').onclick = async () => {
+  if (mic) { mic.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    const parts = [];
+    mic = new MediaRecorder(stream);
+    mic.ondataavailable = e => parts.push(e.data);
+    mic.onstop = () => {
+      recorded = new Blob(parts, {type:mic.mimeType});
+      stream.getTracks().forEach(t => t.stop());
+      mic = null;
+      $('voice').value = '';
+      $('rec').textContent = 'Record again';
+      $('make').disabled = false;
+      say('Voiceover recorded.');
+    };
+    mic.start();
+    $('rec').textContent = 'Stop recording';
+    $('make').disabled = true;
+    say('Recording. Read your script aloud.');
+  } catch { say('Microphone unavailable. Allow access or upload an audio file.'); }
+};
+
+function draw(images, chunks, t, total) {
+  const W = c.width, H = c.height;
+  const bg = g.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#312a9e'); bg.addColorStop(1, '#0d1030');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  if (images.length) {
+    const span = total / images.length;
+    const i = Math.min(images.length - 1, Math.floor(t / span));
+    const im = images[i];
+    const s = Math.max(W / im.width, H / im.height) * (1 + .08 * (t % span) / span);
+    g.drawImage(im, (W - im.width * s) / 2, (H - im.height * s) / 2, im.width * s, im.height * s);
+    g.fillStyle = 'rgba(0,0,0,.3)'; g.fillRect(0, 0, W, H);
+  }
+  const words = chunks.reduce((n, x) => n + x.length, 0);
+  let seen = 0, current = chunks[chunks.length - 1];
+  for (const ch of chunks) {
+    seen += ch.length;
+    if (t < total * seen / words) { current = ch; break; }
+  }
+  g.font = '800 68px system-ui, sans-serif';
+  g.textAlign = 'center'; g.lineJoin = 'round';
+  g.lineWidth = 12; g.strokeStyle = '#000'; g.fillStyle = '#fff';
+  const lines = [''];
+  for (const w of current) {
+    const next = (lines.at(-1) + ' ' + w).trim();
+    if (g.measureText(next).width > W - 100 && lines.at(-1)) lines.push(w);
+    else lines[lines.length - 1] = next;
+  }
+  lines.forEach((l, i) => {
+    const y = H * .62 + i * 84;
+    g.strokeText(l, W / 2, y, W - 80); g.fillText(l, W / 2, y, W - 80);
+  });
+}
+
+$('make').onclick = async () => {
+  const words = $('script').value.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return say('Write a script first.');
+  if (!window.MediaRecorder || !c.captureStream) return say('This browser cannot export video. Try Chrome on a computer.');
+  $('make').disabled = $('rec').disabled = true;
+  $('save').hidden = true;
+  const audio = new AudioContext();
+  try {
+    const chunks = [];
+    for (let i = 0; i < words.length; i += 4) chunks.push(words.slice(i, i + 4));
+    const images = await Promise.all([...$('pics').files].map(f => createImageBitmap(f)));
+    const file = recorded || $('voice').files[0];
+    const stream = c.captureStream(30);
+    let source = null, total = Math.max(3, words.length / 2.5);
+    await audio.resume();
+    if (file) {
+      const buffer = await audio.decodeAudioData(await file.arrayBuffer());
+      total = buffer.duration;
+      source = audio.createBufferSource();
+      source.buffer = buffer;
+      const out = audio.createMediaStreamDestination();
+      source.connect(out);
+      stream.addTrack(out.stream.getAudioTracks()[0]);
+    }
+    const type = ['video/mp4', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+    const rec = new MediaRecorder(stream, {mimeType:type, videoBitsPerSecond:5e6});
+    const parts = [];
+    rec.ondataavailable = e => parts.push(e.data);
+    const done = new Promise(r => rec.onstop = r);
+    draw(images, chunks, 0, total);
+    rec.start();
+    source?.start();
+    const start = audio.currentTime;
+    await new Promise(finish => {
+      (function frame() {
+        const t = audio.currentTime - start;
+        draw(images, chunks, Math.min(t, total), total);
+        say('Creating video: ' + Math.min(100, Math.round(t / total * 100)) + '%');
+        t < total ? requestAnimationFrame(frame) : finish();
+      })();
+    });
+    rec.stop();
+    await done;
+    const link = $('save');
+    URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob(parts, {type}));
+    link.download = 'faceless-video.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    link.hidden = false;
+    say('Your video is ready.');
+  } catch (e) {
+    say('Could not create the video. Try different image or audio files. (' + e.message + ')');
+  } finally {
+    audio.close();
+    $('make').disabled = $('rec').disabled = false;
+  }
+};
+
+draw([], [['Your', 'captions', 'appear', 'here']], 0, 1);
+</script>
+</body>
+</html>
