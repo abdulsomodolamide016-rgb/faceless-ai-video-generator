@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Faceless video maker</title>
+<style>
+:root{--bg:#eef0f7;--card:#fff;--ink:#171a2e;--line:#c5c9dc;--accent:#3b35c4;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#12142a;--card:#1d2040;--ink:#eef0fa;--line:#3d416b;--accent:#8f8aff;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:24px 16px;display:flex;flex-wrap:wrap;gap:32px}
+section{flex:1 1 320px}
+h1{font-size:1.8rem;margin:0 0 16px}
+label{display:block;margin:16px 0 4px;font-weight:600}
+textarea,input[type=file]{width:100%;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:10px;font:inherit}
+button{font:inherit;font-weight:600;padding:10px 16px;margin:16px 8px 0 0;border:2px solid var(--accent);border-radius:6px;background:none;color:var(--ink);cursor:pointer}
+#make{background:var(--accent);color:var(--card)}
+button:disabled{opacity:.5;cursor:default}
+canvas{width:100%;max-width:320px;aspect-ratio:9/16;display:block;margin:auto;border-radius:12px;background:#000;touch-action:none;cursor:move}
+#save{display:block;max-width:320px;text-align:center;margin:12px auto 0;padding:12px;border-radius:6px;background:var(--accent);color:var(--card);font-weight:600;text-decoration:none}
+#save:not([href]){opacity:.45}
+</style>
+</head>
+<body>
+<main>
+<section>
+<h1>Faceless video maker</h1>
+<label for="script">Script</label>
+<textarea id="script" rows="7">Most people quit right before things get easier. Start small. Show up every day. Let time do the heavy lifting.</textarea>
+<button id="auto">Get captions from the voice</button>
+<label for="pics">Background images or videos (optional)</label>
+<input id="pics" type="file" accept="image/*,video/*" multiple>
+<label for="voice">Voiceover audio (optional)</label>
+<input id="voice" type="file" accept="audio/*">
+<button id="rec">Record voiceover</button>
+<button id="make">Create video</button>
+<p id="status" role="status">Keep this tab open while the video is being created.</p>
+</section>
+<section>
+<canvas id="c" width="540" height="960"></canvas>
+<p>Drag on the preview to move the captions.</p>
+<a id="save">Download video</a>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const c = $('c'), g = c.getContext('2d');
+let recorded = null, mic = null, busy = false;
+const pos = {x:.5, y:.62};
+let heard = null, times = null, model = null;
+const say = t => $('status').textContent = t;
+
+$('voice').onchange = () => { recorded = null; heard = null; };
+$('pics').onchange = () => heard = null;
+
+$('rec').onclick = async () => {
+  if (mic) { mic.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+    const parts = [];
+    mic = new MediaRecorder(stream);
+    mic.ondataavailable = e => parts.push(e.data);
+    mic.onstop = () => {
+      recorded = new Blob(parts, {type:mic.mimeType});
+      heard = null;
+      stream.getTracks().forEach(t => t.stop());
+      mic = null;
+      $('voice').value = '';
+      $('rec').textContent = 'Record again';
+      $('make').disabled = false;
+      say('Voiceover recorded.');
+    };
+    mic.start();
+    $('rec').textContent = 'Stop recording';
+    $('make').disabled = true;
+    say('Recording. Read your script aloud.');
+  } catch { say('Microphone unavailable. Allow access or upload an audio file.'); }
+};
+
+async function load(f) {
+  if (!f.type.startsWith('video/')) return createImageBitmap(f);
+  const v = document.createElement('video');
+  v.muted = v.loop = v.playsInline = true;
+  v.preload = 'auto';
+  await new Promise((ok, fail) => {
+    v.onloadeddata = ok;
+    v.onerror = () => fail(new Error('Unsupported video: ' + f.name));
+    v.src = URL.createObjectURL(f);
+  });
+  v.width = v.videoWidth; v.height = v.videoHeight;
+  return v;
+}
+
+// Videos use their own length. Images get 4 seconds each.
+const seconds = m => Number.isFinite(m.duration) ? m.duration : 4;
+
+function draw(images, chunks, t, total) {
+  const W = 720, H = 1280;
+  g.setTransform(.75, 0, 0, .75, 0, 0);
+  const bg = g.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#312a9e'); bg.addColorStop(1, '#0d1030');
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  if (images.length) {
+    const sum = images.reduce((n, m) => n + seconds(m), 0);
+    let i = 0, begin = 0, span = total * seconds(images[0]) / sum;
+    while (i < images.length - 1 && t >= begin + span) {
+      begin += span;
+      span = total * seconds(images[++i]) / sum;
+    }
+    const im = images[i];
+    images.forEach(m => { if (m.pause && m !== im) m.pause(); });
+    if (im.play && im.paused) im.play().catch(() => {});
+    const s = Math.max(W / im.width, H / im.height) * (im.play ? 1 : 1 + .08 * (t - begin) / span);
+    g.drawImage(im, (W - im.width * s) / 2, (H - im.height * s) / 2, im.width * s, im.height * s);
+    g.fillStyle = 'rgba(0,0,0,.3)'; g.fillRect(0, 0, W, H);
+  }
+  const words = chunks.reduce((n, x) => n + x.length, 0);
+  let seen = 0, current = chunks[chunks.length - 1];
+  for (const ch of chunks) {
+    seen += ch.length;
+    if (t < total * seen / words) { current = ch; break; }
+  }
+  let spoken = -1;
+  if (times) {
+    spoken = times.findLastIndex(x => x.s <= t);
+    if (spoken < 0 || t > times[spoken].e + 1.5) return;
+    current = chunks[Math.floor(spoken / 4)];
+  }
+  g.font = '800 68px system-ui, sans-serif';
+  g.textAlign = 'center'; g.lineJoin = 'round';
+  g.lineWidth = 12; g.strokeStyle = '#000'; g.fillStyle = '#fff';
+  let active = Math.min(words - 1, Math.floor(t / total * words));
+  for (const ch of chunks) {
+    if (ch === current) break;
+    active -= ch.length;
+  }
+  if (times) active = spoken % 4;
+  const lines = [[]];
+  for (const w of current) {
+    const line = lines.at(-1);
+    if (line.length && g.measureText([...line, w].join(' ')).width > W - 100) lines.push([w]);
+    else line.push(w);
+  }
+  g.textAlign = 'left';
+  let n = 0;
+  lines.forEach((line, i) => {
+    const full = g.measureText(line.join(' ')).width;
+    const scale = Math.min(1, (W - 80) / full);
+    g.save();
+    const half = full * scale / 2;
+    const cx = Math.max(half + 10, Math.min(W - half - 10, W * pos.x));
+    const top = Math.max(80, Math.min(H - 30 - (lines.length - 1) * 84, H * pos.y));
+    g.translate(cx - half, top + i * 84);
+    g.scale(scale, 1);
+    let x = 0;
+    for (const w of line) {
+      g.fillStyle = n++ === active ? '#ffe13a' : '#fff';
+      g.strokeText(w, x, 0); g.fillText(w, x, 0);
+      x += g.measureText(w + ' ').width;
+    }
+    g.restore();
+  });
+}
+
+$('auto').onclick = async () => {
+  const voice = recorded || $('voice').files[0];
+  const files = voice ? [voice] : [...$('pics').files];
+  if (!files.length) return say('Upload a video or a voiceover first.');
+  $('auto').disabled = $('make').disabled = $('rec').disabled = true;
+  const audio = new AudioContext({sampleRate:16000});
+  try {
+    say('Loading speech recognition. The first time can take a few minutes.');
+    if (!model) {
+      const {pipeline} = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1');
+      model = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-tiny.en_timestamped', {dtype:'q8'});
+    }
+    say('Listening to the voice. Please wait.');
+    const found = [];
+    let offset = 0;
+    for (const f of files) {
+      if (!f.type.startsWith('image/')) {
+        const buffer = await audio.decodeAudioData(await f.arrayBuffer()).catch(() => null);
+        if (buffer) {
+          const out = await model(buffer.getChannelData(0), {return_timestamps:'word', chunk_length_s:30, stride_length_s:5});
+          for (const x of out.chunks) {
+            const w = x.text.trim(), [a, b] = x.timestamp;
+            if (w) found.push({w, s:offset + a, e:offset + (b ?? a + .5)});
+          }
+        }
+      }
+      if (!voice) {
+        const m = await load(f);
+        offset += seconds(m);
+        if (m.src) URL.revokeObjectURL(m.src);
+      }
+    }
+    if (!found.length) throw new Error('No speech found');
+    heard = found;
+    $('script').value = found.map(x => x.w).join(' ');
+    say('Captions ready. Fix any wrong words, keeping the same word count, then click Create video.');
+  } catch (e) {
+    say('Could not get captions: ' + e.message);
+  } finally {
+    audio.close();
+    $('auto').disabled = $('make').disabled = $('rec').disabled = false;
+  }
+};
+
+$('make').onclick = async () => {
+  const words = $('script').value.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return say('Write a script first.');
+  if (!window.MediaRecorder || !c.captureStream) return say('This browser cannot export video. Try Chrome on a computer.');
+  $('make').disabled = $('rec').disabled = $('auto').disabled = true;
+  busy = true;
+  times = heard && heard.length === words.length ? heard : null;
+  $('save').removeAttribute('href');
+  const audio = new AudioContext({latencyHint:'playback'});
+  let images = [];
+  try {
+    const chunks = [];
+    for (let i = 0; i < words.length; i += 4) chunks.push(words.slice(i, i + 4));
+    images = await Promise.all([...$('pics').files].map(load));
+    const file = recorded || $('voice').files[0];
+    const stream = c.captureStream(24);
+    const clips = [];
+    let source = null, total = Math.max(3, words.length / 2.5);
+    await audio.resume();
+    const videos = images.filter(m => m.play);
+    const out = audio.createMediaStreamDestination();
+    if (file) {
+      const buffer = await audio.decodeAudioData(await file.arrayBuffer());
+      total = buffer.duration;
+      source = audio.createBufferSource();
+      source.buffer = buffer;
+      source.connect(out);
+    }
+    if (videos.length) {
+      const length = images.reduce((n, m) => n + seconds(m), 0);
+      total = file ? Math.max(total, length) : length;
+      let at = 0;
+      for (const [i, f] of [...$('pics').files].entries()) {
+        if (images[i].play) {
+          const buffer = await audio.decodeAudioData(await f.arrayBuffer()).catch(() => null);
+          if (buffer) {
+            const clip = audio.createBufferSource();
+            const gain = audio.createGain();
+            clip.buffer = buffer;
+            gain.gain.value = file ? .3 : 1;
+            clip.connect(gain).connect(out);
+            clips.push({clip, at});
+          }
+        }
+        at += total * seconds(images[i]) / length;
+      }
+    }
+    if (file || videos.length) stream.addTrack(out.stream.getAudioTracks()[0]);
+    const type = ['video/mp4', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+    const rec = new MediaRecorder(stream, {mimeType:type, videoBitsPerSecond:2.5e6, audioBitsPerSecond:128000});
+    const parts = [];
+    rec.ondataavailable = e => parts.push(e.data);
+    const done = new Promise(r => rec.onstop = r);
+    draw(images, chunks, 0, total);
+    rec.start();
+    const start = audio.currentTime + .1;
+    source?.start(start);
+    clips.forEach(x => x.clip.start(start + x.at));
+    await new Promise(finish => {
+      let last = -1;
+      (function frame() {
+        const t = Math.max(0, audio.currentTime - start);
+        if (t - last >= 1 / 32 || t >= total) {
+          last = t;
+          draw(images, chunks, Math.min(t, total), total);
+        }
+        say('Creating video: ' + Math.min(100, Math.round(t / total * 100)) + '%');
+        t < total ? requestAnimationFrame(frame) : finish();
+      })();
+    });
+    rec.stop();
+    await done;
+    const link = $('save');
+    URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob(parts, {type}));
+    link.download = 'faceless-video.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    say('Your video is ready.');
+  } catch (e) {
+    say('Could not create the video. Try different image or audio files. (' + e.message + ')');
+  } finally {
+    audio.close();
+    images.forEach(m => { if (m.pause) { m.pause(); URL.revokeObjectURL(m.src); } });
+    $('make').disabled = $('rec').disabled = $('auto').disabled = false;
+    busy = false;
+    times = null;
+  }
+};
+
+const preview = () => draw([], [['Your', 'captions', 'appear', 'here']], 0, 1);
+function move(e) {
+  const box = c.getBoundingClientRect();
+  pos.x = (e.clientX - box.left) / box.width;
+  pos.y = (e.clientY - box.top) / box.height;
+  if (!busy) preview();
+}
+c.onpointerdown = e => { c.setPointerCapture(e.pointerId); move(e); };
+c.onpointermove = e => { if (c.hasPointerCapture(e.pointerId)) move(e); };
+$('save').onclick = () => { if (!$('save').href) say('Create the video first.'); };
+preview();
+</script>
+</body>
+</html>
