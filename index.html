@@ -31,39 +31,42 @@ textarea{resize:vertical}
 <main>
 <section>
 <h1>Faceless video maker</h1>
-<label for="script">Video script</label>
-<textarea id="script" rows="12" placeholder="Type or paste your script here. Example: Want to save money? Start small. Set aside a little every week, and watch it grow."></textarea>
+<label for="script">Your video prompt</label>
+<textarea id="script" rows="12" placeholder="Describe your video: who, what happens, where, style and camera. Example: A young farmer plants a seed at sunrise, cares for it through a storm, and harvests a huge mango. Warm 3D animation, slow camera moves."></textarea>
 <div id="count" aria-live="polite">0 words, 0 characters</div>
+<button id="go">Generate video</button>
+<label><input id="move" type="checkbox" checked> Animate actions (paid, about $0.50 per scene)</label>
+<progress id="bar" max="100" value="0" style="width:100%"></progress>
+<details><summary>Options (all optional)</summary>
+<label><input id="narrate" type="checkbox"> Add AI narration</label>
 <label for="look">Animation style</label>
 <select id="look"></select>
-<button id="auto">Get captions from the voice</button>
+<button id="auto" hidden>Get captions from the voice</button>
 <label for="size">Subtitle size</label>
 <select id="size"><option value="48">Small</option><option value="68" selected>Medium</option><option value="90">Large</option></select>
 <label for="style">Subtitle style</label>
 <select id="style"><option value="classic">Classic (yellow highlight)</option><option value="green">Green highlight</option><option value="box">Black background</option><option value="serif">Serif</option></select>
-<button id="plan">1. Plan scenes</button>
-<button id="gen">2. Generate visuals</button>
-<details><summary>Image generator setup (required for step 2)</summary>
+<details><summary>Generator setup (needed once)</summary>
 <p>Deploy worker.js to Cloudflare, then enter its address and your password.</p>
 <input id="api" type="url" placeholder="https://name.account.workers.dev" aria-label="Worker address">
 <input id="key" type="password" placeholder="Password" aria-label="Password"></details>
-<div id="scenes"></div>
 <label><input id="caps" type="checkbox"> Show captions</label>
 <label for="speaker">AI voice</label>
 <select id="speaker"><option value="light">Light voice (best for phones)</option><option value="af_heart">Female (US)</option><option value="am_michael">Male (US)</option><option value="bf_emma">Female (UK)</option><option value="bm_george">Male (UK)</option></select>
-<button id="ai">Make AI voiceover</button>
+<button id="ai" hidden>Make AI voiceover</button>
 <audio id="listen" controls hidden style="width:100%;margin-top:12px"></audio>
-<label for="pics">Background images or videos (optional)</label>
-<input id="pics" type="file" accept="image/*,video/*" multiple>
+<input id="pics" type="file" accept="image/*,video/*" multiple hidden>
 <label for="voice">Voiceover audio (optional)</label>
 <input id="voice" type="file" accept="audio/*">
 <button id="rec">Record voiceover</button>
-<button id="make">Create video</button>
+</details>
+<button id="make">Make video again</button>
 <p id="status" role="status">Keep this tab open while the video is being created.</p>
 </section>
 <section>
 <canvas id="c" width="540" height="960"></canvas>
 <p>Drag on the preview to move the captions.</p>
+<video id="result" controls playsinline hidden style="width:100%;max-width:320px;display:block;margin:12px auto"></video>
 <a id="save">Download video</a>
 </section>
 </main>
@@ -122,6 +125,7 @@ const seconds = m => m.dur ?? (Number.isFinite(m.duration) ? m.duration : 4);
 
 // name: [colour filter, resolution, frames per second]
 const LOOKS = {
+  'From my prompt':['none'],
   '2D cartoon':['saturate(1.9) contrast(1.35)'], '3D animation':['saturate(1.3) brightness(1.08)'],
   'Motion graphics':['saturate(1.2) brightness(.8)'], 'Kinetic typography':['brightness(.35)'],
   'Anime-inspired':['saturate(1.6) brightness(1.1) contrast(1.15)'], 'Stop motion':['sepia(.25)',1,8],
@@ -219,14 +223,14 @@ function draw(images, chunks, t, total) {
     const im = images[i];
     images.forEach(m => { if (m.pause && m !== im) m.pause(); });
     if (im.play && im.paused) im.play().catch(() => {});
-    const s = Math.max(W / im.width, H / im.height) * (im.play ? 1 : 1.04 + .12 * (t - begin) / span);
-    const pan = scenes.length && !im.play ? (i % 2 ? 1 : -1) * ((t - begin) / span - .5) * (im.width * s - W) * .5 : 0;
+    const s = Math.max(W / im.width, H / im.height) * (im.play ? 1 : im.cam === 'zoom-out' ? 1.18 - .14 * (t - begin) / span : im.cam?.startsWith('pan') ? 1.15 : 1.04 + .14 * (t - begin) / span);
+    const pan = im.cam?.startsWith('pan') ? (im.cam === 'pan-left' ? 1 : -1) * (.5 - (t - begin) / span) * (im.width * s - W) : 0;
     g.drawImage(im, (W - im.width * s) / 2 + pan, (H - im.height * s) / 2, im.width * s, im.height * s);
     g.filter = 'none';
     g.fillStyle = 'rgba(0,0,0,.2)'; g.fillRect(0, 0, W, H);
   }
   if (!scenes.length) decorate(look, t);
-  if (!$('caps').checked) return;
+  if (!$('caps').checked || !chunks.length) return;
   const words = chunks.reduce((n, x) => n + x.length, 0);
   let seen = 0, current = chunks[chunks.length - 1];
   for (const ch of chunks) {
@@ -343,8 +347,8 @@ function wav(samples, rate) {
 }
 
 $('ai').onclick = async () => {
-  const words = $('script').value.trim().split(/\s+/).filter(Boolean);
-  if (!words.length) return say('Write a script first.');
+  const words = narration();
+  if (!words.length) return;
   const buttons = ['ai', 'auto', 'make', 'rec'].map($);
   buttons.forEach(b => b.disabled = true);
   try {
@@ -396,13 +400,10 @@ $('ai').onclick = async () => {
 };
 
 $('make').onclick = async () => {
-  const words = $('script').value.trim().split(/\s+/).filter(Boolean);
-  if (!words.length) return say('Write a script first.');
+  const words = narration();
   if (!window.MediaRecorder || !c.captureStream) return say('This browser cannot export video. Try Chrome on a computer.');
-  const sceneMode = scenes.length > 0;
-  if (sceneMode && (scenes.some(x => !x.asset) || scenes.map(x => x.text).join(' ').split(' ').length !== words.length))
-    return say('No video made. Every scene needs a visual, and after editing the script you must plan scenes again.');
-  if (!sceneMode && !$('pics').files.length) return say('No video made. Plan scenes and add their visuals first, or upload your own footage.');
+  const sceneMode = true;
+  if (!scenes.length || scenes.some(x => !x.asset)) return say('No video made yet. Tap Generate video.');
   $('make').disabled = $('rec').disabled = $('auto').disabled = true;
   busy = true;
   $('look').disabled = true;
@@ -417,7 +418,7 @@ $('make').onclick = async () => {
     const file = recorded || $('voice').files[0];
     const stream = c.captureStream(24);
     const clips = [];
-    let source = null, total = Math.max(3, words.length / 2.5);
+    let source = null, total = scenes.reduce((n, x) => n + x.seconds, 0);
     await audio.resume();
     const videos = images.filter(m => m.play);
     const out = audio.createMediaStreamDestination();
@@ -430,10 +431,12 @@ $('make').onclick = async () => {
     }
     if (sceneMode) {
       const timed = heard && heard.length === words.length;
-      let n = 0;
-      const starts = scenes.map(x => {
-        const at = n === 0 ? 0 : timed ? heard[n].s : total * n / words.length;
-        n += x.text.split(' ').length;
+      let n = 0, before = 0;
+      const all = scenes.reduce((sum, x) => sum + x.seconds, 0);
+      const starts = scenes.map((x, i) => {
+        const at = i === 0 ? 0 : timed ? heard[n]?.s ?? total : total * before / all;
+        n += x.text.split(/\s+/).filter(Boolean).length;
+        before += x.seconds;
         return at;
       });
       images.forEach((m, i) => { m.dur = (starts[i + 1] ?? total) - starts[i]; if (m.play) m.currentTime = 0; });
@@ -476,7 +479,8 @@ $('make').onclick = async () => {
           last = t;
           draw(images, chunks, Math.min(t, total), total);
         }
-        say('Creating video: ' + Math.min(100, Math.round(t / total * 100)) + '%');
+        $('bar').value = 60 + Math.min(40, t / total * 40);
+        say('Assembling video: ' + Math.min(100, Math.round(t / total * 100)) + '%');
         t < total ? requestAnimationFrame(frame) : finish();
       })();
     });
@@ -485,6 +489,9 @@ $('make').onclick = async () => {
     const link = $('save');
     URL.revokeObjectURL(link.href);
     link.href = URL.createObjectURL(new Blob(parts, {type}));
+    $('result').src = link.href;
+    $('result').hidden = false;
+    $('bar').value = 100;
     link.download = 'faceless-video.' + (type.includes('mp4') ? 'mp4' : 'webm');
     say('Your video is ready.');
   } catch (e) {
@@ -525,6 +532,7 @@ for (const id of ['api', 'key']) {
 }
 async function ask(body) {
   const res = await fetch($('api').value, {method:'POST', headers:{'Content-Type':'application/json', 'X-Password':$('key').value}, body:JSON.stringify(body)});
+  if (res.headers.get('Content-Type')?.startsWith('video/')) return {video:await res.blob()};
   const data = await res.json();
   if (!res.ok) throw new Error(data.error);
   return data;
@@ -535,84 +543,64 @@ function show(asset) {
   g.setTransform(.75, 0, 0, .75, 0, 0);
   g.drawImage(asset, (720 - asset.width * k) / 2, (1280 - asset.height * k) / 2, asset.width * k, asset.height * k);
 }
-function list() {
-  $('scenes').replaceChildren(...scenes.map((x, i) => {
-    const card = document.createElement('div');
-    card.className = 'scene';
-    const title = document.createElement('p');
-    title.textContent = `Scene ${i + 1}: ${x.text}`;
-    const visual = document.createElement('textarea');
-    visual.value = x.visual;
-    visual.placeholder = 'Describe what we should see';
-    visual.oninput = () => x.visual = visual.value;
-    const file = document.createElement('input');
-    file.type = 'file';
-    file.accept = 'image/*,video/*';
-    file.onchange = async () => {
-      if (busy || !file.files[0]) return;
-      try {
-        x.asset = await load(file.files[0]);
-        x.made = false;
-        x.url = x.asset.src || URL.createObjectURL(file.files[0]);
-        list(); show(x.asset);
-      } catch (e) { say(e.message); }
-    };
-    card.append(title, visual);
-    if (x.asset) {
-      const thumb = document.createElement(x.asset.play ? 'video' : 'img');
-      thumb.src = x.url;
-      thumb.onclick = () => show(x.asset);
-      card.append(thumb);
-    }
-    card.append(file);
-    return card;
-  }));
-}
-$('plan').onclick = async () => {
-  if (busy) return;
-  const parts = [];
-  let part = [];
-  for (const w of $('script').value.trim().split(/\s+/).filter(Boolean)) {
-    part.push(w);
-    if ((/[.!?]$/.test(w) && part.length >= 6) || part.length >= 22) { parts.push(part.join(' ')); part = []; }
+const narration = () => scenes.map(x => x.text).join(' ').split(/\s+/).filter(Boolean);
+let aiVoice = null, draft = null;
+async function animateScene(x, image, i) {
+  if (!x.job) x.job = (await ask({animate:{image, motion:`${x.action || x.visual}. Camera: ${x.camera}.`}})).job;
+  for (let tries = 0; tries < 120; tries++) {
+    say(`Animating scene ${i + 1}. This can take a few minutes.`);
+    const out = await ask({job:x.job}).catch(e => { if (e.message.startsWith('Animation failed')) x.job = null; throw e; });
+    if (out.video) return load(new File([out.video], `scene${i + 1}.mp4`, {type:'video/mp4'}));
+    await new Promise(done => setTimeout(done, 5000));
   }
-  if (part.length) parts.push(part.join(' '));
-  if (!parts.length) return say('Write a script first.');
-  scenes = parts.map(text => ({text, visual:'', asset:null}));
-  list();
-  if (!$('api').value) return say('Scenes planned. AI descriptions need the image generator setup; you can type them or upload your own visuals.');
-  $('plan').disabled = true;
+  throw new Error('Still animating. Tap Generate video again to continue.');
+}
+$('go').onclick = async () => {
+  const brief = $('script').value.trim();
+  if (busy) return;
+  if (!brief) return say('Enter a prompt first.');
+  if (!$('api').value) return say('Setup needed: open Options, then Generator setup. No video was generated.');
+  $('go').disabled = $('make').disabled = true;
+  $('result').hidden = true;
+  $('save').removeAttribute('href');
+  scenes = []; heard = null;
+  if (recorded && recorded === aiVoice) recorded = null;
   try {
-    say('Writing scene descriptions.');
-    const {visuals} = await ask({scenes:parts});
-    scenes.forEach((x, i) => x.visual = visuals[i] || '');
-    list();
-    say('Check and edit the descriptions, then generate visuals.');
-  } catch (e) { say('Could not write descriptions: ' + e.message); }
-  $('plan').disabled = false;
-};
-$('gen').onclick = async () => {
-  if (!$('api').value) return say('Setup needed: the image generator is not configured, so nothing was generated.');
-  if (!scenes.length) return say('Plan scenes first.');
-  const locked = ['gen', 'plan', 'make'].map($);
-  locked.forEach(b => b.disabled = true);
-  try {
-    for (const [i, x] of scenes.entries()) {
-      if (x.asset) continue;
-      if (!x.visual.trim()) throw new Error(`Scene ${i + 1} needs a description`);
-      say(`Generating visual ${i + 1} of ${scenes.length}.`);
-      const {image} = await ask({prompt:`${$('look').value} style illustration. ${x.visual} Subject centered. No text, no letters.`});
-      const blob = await (await fetch('data:image/jpeg;base64,' + image)).blob();
-      x.asset = await createImageBitmap(blob);
-      x.url = URL.createObjectURL(blob);
-      x.made = true;
-      list(); show(x.asset);
+    $('bar').value = 5;
+    say('Planning your scenes.');
+    const moving = $('move').checked;
+    const key = JSON.stringify([brief, $('look').value, moving]);
+    if (draft?.key !== key) {
+      const plan = await ask({brief, style:$('look').value});
+      const made = plan.scenes.map(x => ({text:x.narration || '', seconds:moving ? 5 : Math.min(8, Math.max(2, +x.seconds || 4)), visual:x.visual, action:x.action, camera:x.camera}));
+      if (moving && !confirm(`Animate ${made.length} scenes? Estimated cost: $${(made.length * .5).toFixed(2)} on your fal account.`)) throw new Error('Cancelled. Nothing was animated.');
+      draft = {key, plan, made};
     }
-    say('All visuals are ready. Add a voiceover, then click Create video.');
+    const {plan, made} = draft;
+    for (const [i, x] of made.entries()) {
+      if (x.asset) continue;
+      say(`Creating scene ${i + 1} of ${made.length}.`);
+      const {image} = await ask({prompt:`${plan.style}. ${x.visual}. Characters: ${plan.characters}. No text, no letters, no watermark.`});
+      const blob = await (await fetch('data:image/jpeg;base64,' + image)).blob();
+      const still = await createImageBitmap(blob);
+      show(still);
+      x.image ||= image;
+      x.asset = moving ? await animateScene(x, x.image, i) : still;
+      x.asset.cam = x.camera;
+      show(x.asset);
+      $('bar').value = 5 + 50 * (i + 1) / made.length;
+    }
+    scenes = made;
+    draft = null;
+    if ($('narrate').checked && !recorded && !$('voice').files[0]) {
+      await $('ai').onclick();
+      aiVoice = recorded;
+    }
+    $('make').disabled = false;
+    await $('make').onclick();
   } catch (e) { say('Generation stopped: ' + e.message); }
-  locked.forEach(b => b.disabled = false);
+  $('go').disabled = $('make').disabled = false;
 };
-$('look').addEventListener('change', () => { scenes.forEach(x => { if (x.made) x.asset = null; }); list(); });
 $('caps').onchange = () => { if (!busy) preview(); };
 </script>
 </body>
